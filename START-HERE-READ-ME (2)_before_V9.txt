@@ -1,0 +1,255 @@
+# START-HERE-READ-ME.txt (V7 — Master Reference)
+Save this over the existing `START-HERE-READ-ME.txt` in `C:\nba_dfs_optimizer_and_simulator-main\`. Read this before touching any file. Every file in the folder is documented below with Purpose, Depends on, and Active/Retired status. 
+
+*Note: The root folder is now kept clean. Non-core scripts and data files have been organized into dedicated subfolders (`data/`, `config/`, `profiles/`, `tools/`, `backups/`, `logs/`).*
+
+## 1. QUICK START
+
+| I want to... | Run / Do this |
+| :--- | :--- |
+| Use the full desktop GUI | Double-click `new_1.py` |
+| Use the phone app (CPU) | Double-click `start_web.bat` (or `python web_app.py`) |
+| Use the phone app (GPU) | Run `.venv-gpu\Scripts\activate`, then `python web_app.py` (or `start_web_gpu.bat`) |
+| Verify nothing is broken after an edit | Double-click `run_selftest.bat` |
+| Pull fresh NBA game logs | Double-click `refresh_nba_data.bat` |
+| Import a FanDuel contest result to train the ML models | Inside the app: Backtest tab → Auto-add results (finds the slate) |
+| Compare a past slate's actual results vs. optimal build | Inside the app: Backtest tab → select archive → Run Backtest |
+| Fix lineups after a late scratch | Inside the app: Swap tab → upload your entries CSV → Plan swaps |
+| Tune settings, one stage per run | Auto-Tune button on the web app (or `python auto_tune.py --run`). Each run does ONE stage, prints the winner, then stops; the next run does the next stage. `python auto_tune.py --status` shows progress. |
+| Load a real prize table | In the GUI Settings: click Load $4K Piggy Payout (or upload a `.txt` prize list) |
+| Save/Load a settings preset | Inside the Web App: Build tab → Settings Preset dropdown / Save button |
+
+**Key rule**: the folder must live outside OneDrive (DLL file-lock crashes). Current location `C:\nba_dfs_optimizer_and_simulator-main` is correct.
+
+## 2. HARDWARE / ENVIRONMENT
+- **OS**: Windows 10 (AMD64)
+- **CPU**: AMD Ryzen 5 3600 (6C / 12T)
+- **RAM**: 16 GB
+- **GPU**: AMD Radeon RX 5700 XT (8 GB, GCN) → DirectML only; CuPy will not work.
+- **Python 3.13 (Global)**: CPU pipeline.
+- **Python 3.12 (.venv-gpu)**: GPU pipeline. **CRITICAL RULE**: NEVER install `torch-directml` or `numpy>=2.1` into Python 3.13. GPU features ONLY work in the `.venv-gpu` environment.
+- **Core deps**: `numpy`, `pandas`, `scipy`
+- **Optional deps**: `pulp` (MILP fallback), `scikit-learn` (GB ownership + projection correction), `nba_api` (real parameter measurement), `optuna` (auto-tune), `playwright` (DFF auto-download), `torch-directml` (GPU acceleration).
+
+## 3. FILE DEPENDENCY MAP
+(The V6 diagram had an unclosed code fence and drew arrows that are not real imports. This list is based on the actual `import` lines in new_1.py and web_app.py; items marked * come from earlier notes and were not re-checked in V7.)
+
+```text
+new_1.py  (engine + Tk GUI; imports nothing from the web side)
+  hard requirement : pbp_engine.py   <- SimulationEngine.run() does `from pbp_engine import ARCH_SHARES`,
+                                        so even sim_engine="game" fails without pbp_engine.py
+  optional         : nba_feed.py, nba_news.py, field_model.py, payouts.py, gpu_engine.py (.venv-gpu only)
+  external         : numpy, pandas, scipy (HiGHS MILP); pulp, scikit-learn, nba_api are optional
+
+web_app.py  (phone server; imports the engine by name via --engine, default new_1)
+  imports          : new_1, news_monitor, nba_news, late_swap, payouts
+  lazy / optional  : auto_tune (numpy + pandas only; no optuna since V8), playwright (DFF download)
+
+*field_calibration.py, field_diagnostic.py, results_import.py, replay_backtest.py -> read new_1 / field_model
+*selftest.py, agent_check.py -> run everything above
+```
+
+## 4. CORE ENGINE FILES (Must stay in Root)
+### 4.1 new_1.py — THE ENGINE (Active)
+Purpose: The mathematical heart of the system. Loads slates, runs Monte Carlo simulation, generates a synthetic contest field, uses MILP to build candidate lineups, uses submodular selection to pick a portfolio, validates, and exports. Contains the Tkinter desktop GUI.
+Key Features:
+- Settings: Master dataclass. Includes use_gpu, use_full_contest_field, hybrid_cash_share, etc.
+- SimulationEngine: The Gaussian-Copula sim.
+- FieldGenerator / RealisticFieldGenerator: Generates the synthetic field.
+- CandidateGenerator: Lazy Greedy (CELF) submodular selection with a heap for fast portfolio building.
+- LineupModel: One MILP per slate. Applies a small penalty on early-game players in GPP flex slots so late games stay swappable.
+- Pipeline: Orchestrator: Load → News → Ownership → Simulate → Optimal → Field → Candidates → Select → Validate.
+
+### 4.2 pbp_engine.py — PLAY-BY-PLAY SIMULATOR (Active)
+Purpose: Simulates games possession-by-possession. Naturally produces realistic minutes, blowout effects, foul-outs, and teammate correlation.
+Key Features: 16 three-minute segments; foul-out fixes that mask players even if the team has <5 eligible; calibrates propensities to match projections.
+
+### 4.3 gpu_engine.py — AMD GPU ACCELERATION (Active in .venv-gpu)
+Purpose: Subclasses SimulationEngine to offload matrix math to the AMD GPU via DirectML. Matches CPU output statistically.
+Key Features: Uses torch_directml; silently falls back to CPU if the library is missing or the device is unusable.
+
+### 4.4 nba_feed.py — MEASURED NBA PARAMETERS (Active)
+Purpose: Turns free nba_api game logs into measured parameters (volatility, correlation, pace).
+Key Features: compute_pair_excess() (real teammate-pair correlation); LineHistory (measures Vegas spread/total miss SDs); compute_profiles() (EWMA-smoothed minutes and volatility).
+
+## 5. NEWS & MONITORING FILES
+### 5.1 nba_news.py (Active)
+Purpose: Fetches ESPN injury JSON and ESPN scoreboard (spreads, totals). Maps every status to a play probability.
+Key Features: status_to_prob(), apply_news() (mutates pool, removes OUT players), reprice_for_outs() (raises teammates' projections when a player is out), apply_availability() (players with play_prob < 1 score 0 in the right share of sims).
+
+### 5.2 news_monitor.py (Active)
+Purpose: Watches the injury feed every 30–N seconds while the app is open. Sends a banner + beep + ntfy.sh push when a slate player's status changes by ≥ 0.15 probability. Exposes a phone page for manual overrides.
+
+## 6. FIELD & PAYOUT FILES
+### 6.1 field_model.py (Active)
+Purpose: Replaces the naive FieldGenerator with a version fitted to real contests (uses config/field_profile.json).
+Key Features: Iterative Proportional Fitting (IPF) to match target player exposures; 25% clone share; per-lineup chalk temperature.
+
+### 6.2 field_calibration.py (Active)
+Purpose: Parses FanDuel contest results CSVs, computes real field stats, and grid-searches config/field_profile.json parameters to minimize loss.
+Usage: python field_calibration.py results1.csv results2.csv --fit
+
+### 6.3 field_diagnostic.py (Active)
+Purpose: Given a slate CSV + results CSV pair, measures the synthetic field's field_exposure vs the real %Drafted per player.
+Usage: python field_diagnostic.py slate.csv results.csv
+
+### 6.4 payouts.py (Active)
+Purpose: Parse the actual prize table for the contest. Needed for lottery_top4/lottery_top1 objectives to compute the top-X threshold value.
+
+## 7. LATE SWAP + RESULTS FILES
+### 7.1 late_swap.py (Active)
+Purpose: Fixes entries you already submitted when news breaks. Locks players whose game has started, re-solves with the current sim + field + payout.
+Key Features: Modes: "fix" (only OUT/doubtful players) or "optimize" (re-optimize every unlocked slot).
+
+### 7.2 results_import.py (Active)
+Purpose: Auto-pairs a FanDuel results CSV with its archived slate. Feeds ownership + projection training data, then measures how accurate your ownership projections were.
+
+### 7.3 selftest.py (Active)
+Purpose: The regression test suite. Run after every change. 
+*Note: Outputs selftest_after_N.txt snapshots into the `logs/` folder.*
+
+### 7.4 agent_check.py (Active)
+Purpose: Quick diagnostic report for a reviewer. Runs selftest.py, prints latest archive, model health, backtest history. Saves to logs/agent_check_<timestamp>.txt.
+
+## 8. TUNING SCRIPTS
+### 8.1 auto_tune.py (Active) - STAGED TUNER (V8, replaces the Optuna version)
+Purpose: improve your winning profile one group of settings at a time. Each click of Auto-Tune runs ONE stage, prints what won, saves the improved base and stops. The next click starts the next stage from that base.
+
+Stages: 0 World model (field_sharp_share, ownership_error, ownership_groups) | 1 Player filters (min_projection, lineup-ownership band) | 2 Portfolio shape (hybrid cash/lottery split, max_overlap, max_exposure, uniform vs hybrid) | 3 Lineup construction (leverage, GPP variance, GPP correlation, randomness) | 4 Engine and feature switches (blend engine, NBA half-life, ablations) | 5 Learned models (SKIPPED until new_1.py gets a leave-this-slate-out option; otherwise the test would leak).
+
+How a stage decides:
+- Starts from the BASE profile at the top of auto_tune.py (the profile you won with) plus anything earlier stages adopted. Nothing else changes.
+- Same slates and seed for every trial. Baseline is re-run each stage, plus once with another seed to measure Monte-Carlo noise.
+- Metric: share of your lineups that finish in the contest's top 1% (also shows top 0.1%, top 0.01%, first place, ROI).
+- A variant is adopted only if the 90% bootstrap interval of its per-slate improvement is above zero AND the gain beats the noise floor. If several win they are combined and re-tested; if the combination is not better, only the best single change is kept.
+- Every 4th slate is a holdout: reported after a change, never used to decide.
+- Historical availability matches the Backtest tab (players who scored 0 are treated as out).
+
+Files: profiles/autotune_state.json (progress and current base), profiles/autotune_current.json (shows in Settings Preset as "Autotune Current"), profiles/autotune_after_stageN.json, profiles/autotune_start.json, logs/autotune_stageN_report.txt, logs/autotune_cache.json (finished runs; auto-invalidated when new_1.py changes).
+Controls: stop from the web app at any time (the stage restarts next time and reuses finished runs); `FORCE_STAGE = n` at the top of the file re-runs one stage; delete profiles/autotune_state.json to start over; `BASE_OVERRIDES` (for example `{"sims": 3000}`) speeds up tuning.
+Expect: with about a dozen slates only large effects can be detected, so most variants will read "no clear change". That is the correct answer, not a failure. Each stage takes roughly 4 to 8 hours with about 12 slates (the log prints an estimate once a slate has been timed); BASE_OVERRIDES = {"sims": 2500} roughly halves that.
+
+### 8.2 RETIRED TUNING SCRIPTS (In backups/tools)
+- `random_tune.py`: Retired diagnostic (moved to `tools/`).
+- `tune_settings.py` / `tune_strategy.py`: Retired grid searches (moved to `backups/`). `auto_tune.py` completely replaces these.
+
+## 9. MOBILE APP FILES
+### 9.1 web_app.py (Active) — V7
+Purpose: The mobile web server. Runs the entire pipeline in the background and serves a mobile-first PWA with tabs for Build, Lineups, Exposure, Pool, Report, Swap, Backtest, and News.
+Key Features: Auto-detects Tailscale IPs; supports DFF auto-download; exposes /api/backtest and /api/tune endpoints.
+V7 notes:
+- `/api/select` now exists (the slate / template / prize-table dropdowns were returning 404 in V6).
+- Run `python web_app.py --host 127.0.0.1` to turn phone access off; default stays 0.0.0.0 (Tailscale + home wifi).
+- web_prefs.json (holds your access key) is read from `config/` if it exists there, otherwise from the app folder, and is written back to the same place. V6 said `config/` but the code used the app folder.
+- Backtest tab has a "FanDuel entry name" box (was hard-coded). It is how your own rows are found in a results file.
+- A blank Seed box now means random. Blank numeric boxes leave the setting alone instead of writing 0.
+- Each build runs on a snapshot of the settings, so tapping Save Settings mid-build cannot change it.
+- Entries export: only template-listed files are accepted; if you built more lineups than the template has rows, the extra ones are reported and NOT written (V6 wrote rows with blank entry ids).
+
+### 9.2 start_web.bat / start_web_gpu.bat (Active)
+Launch scripts for the web app.
+
+## 10. UTILITY SCRIPTS & DATA FILES
+### 10.1 Root Utility Scripts (Must stay in root)
+- `process_results.py` (Active): Takes raw FanDuel results from raw_results/, computes slate ID, generates a synthetic slate.csv (5-game rolling projection), archives to slate_archive/<id>/historical/.
+- `scrape_fanduel.py` (Optional/Active): Playwright scraper — takes URLs from links.txt, saves player lists to raw_slates/slate_<id>.csv.
+- `replay_backtest.py` (Active): Rebuilds historical slates using V2 engine config (GB ownership, proj correction, hybrid mode) and measures real ROI from archived prize tables.
+
+### 10.2 RETIRED / BACKUP / DO-NOT-RUN FILES (Moved to `backups/` or `tools/`)
+- `apply_updates.py`: Legacy patch script used to upgrade older versions of new_1.py. Do not run.
+- `_old.py`: Old backup of new_1.py. Do not run.
+- `new_1 - broken.py`: Backup copy of new_1.py. Do not run.
+- `web_app - Copy.py`: Backup copy of web_app.py. Do not run.
+- `cheap player lookup.py`: Diagnostic only — samples a results CSV and prints a lineup string. (In `tools/`)
+- `clean_slate.py.py`: Diagnostic only — removes one slate ID from every learning CSV. (In `tools/`)
+- `deepseek_python_20261103_92fbd8.py`: One-off diagnostic that checks stack distribution in the synthetic field. (In `backups/`)
+- `sysinfo.py`: Prints CPU/GPU/RAM info. (In `tools/`)
+
+### 10.3 Data Files (Learning & State)
+*NOTE: Data files are now organized into subfolders.*
+| File | New Location | Purpose | Written by | Read by |
+| :--- | :--- | :--- | :--- | :--- |
+| calibration_history.csv | `data/` | Log of (proj, actual, PIT, DNP) rows per slate | new_1.CalibrationLog.save() | new_1.calibration_report() |
+| contest_learning_150_max.csv | `data/` | Construction profiles of top-30 scoring lineups | new_1.ContestLearningEngine.save_profile() | ConstructionScorer |
+| line_history.csv | `data/` | Every slate's spreads/totals | nba_feed.LineHistory.record() | nba_feed.LineHistory.miss_stats() |
+| ownership_accuracy.csv | `data/` | Per-slate ownership MAE/bias/corr/log-sd | results_import._log_accuracy() | results_import.suggested_ownership_error() |
+| news_cache.json | `config/` | Last injury/scoreboard snapshot | nba_news.NewsFeed._save_cache() | nba_news.NewsFeed._load_cache() |
+| field_profile.json | `config/` | Fitted field-model params | field_calibration.py --fit | field_model.load_profile() |
+| web_prefs.json | `config/` | Web app settings + access key | web_app.WebApp.save_prefs() | Web app at startup |
+| winning profile.json | `profiles/` | A known-good settings profile | Manual / historical | Web app Settings Preset dropdown |
+| autotune_cache.json | `logs/` | Finished (slate, config, seed) tuning runs | auto_tune.py | auto_tune.py |
+| autotune_stageN_report.txt | `logs/` | Result table and winner of each tuning stage | auto_tune.py | You |
+| selftest_after_*.txt | `logs/` | Selftest output snapshots | selftest.py | Manual review |
+
+## 11. FOLDERS
+- **fanduel_sync/**: Most important. Drop FD player lists (*-players-list.csv) and entries templates (*-entries-upload-template.csv) here. Mobile app sync buttons read from this.
+- **slate_archive/**: Every build's snapshot (slate.csv, template.csv, settings.json, lineups.csv, pool.csv, meta.json) saved in <slate_id>/<timestamp>/.
+- **uploads/**: Files the mobile app saves on your behalf (DFF downloads, uploaded CSVs).
+- **nba_cache/**: Cached player_logs_2025-26.csv and player_logs_2026-27.csv from nba_api.
+- **ownership_data/**: ownership_training.csv for GBOwnershipModel.
+- **projection_data/**: projection_training.csv for ProjectionModel.
+- **data/**: Historical logs (calibration, contest learning, line history, ownership accuracy).
+- **config/**: Config files (field_profile, news_cache, web_prefs).
+- **profiles/**: JSON settings presets (e.g., Trial 11 Winner).
+- **logs/**: Diagnostic snapshots (agent_check), tuning results, selftest texts.
+- **tools/**: Utility scripts (sysinfo, clean_slate, cheap player lookup).
+- **backups/**: Old, retired, or broken scripts. Do not run.
+
+## 12. DAILY WORKFLOW (PRO TIPS)
+Morning routine:
+1. Log into FanDuel → download Player List and Entries Template → drop both in fanduel_sync/.
+2. On phone web app: tap "Find Template in PC Downloads" and "Find Entries Template".
+3. Tap "Refresh DFF Projections" (auto-scrapes DFF and maps columns).
+4. Build.
+
+Getting the fair prize structure:
+1. Pick a preset in the Web App: $12K / $4K / $3.5K Piggy.
+2. Toggle portfolio_mode = "hybrid" and set hybrid_cash_share = 0.80.
+
+Stopping mid-build: Tap Stop on phone. Backend finishes the current sim batch cleanly.
+
+Late swap: Upload entries file → set risk threshold to 60% → Plan swaps. Uses current sim + field.
+
+Push notifications: News tab → set ntfy.sh topic → Start.
+
+Tuning: web app Auto-Tune button runs one stage per click. Pause/Resume works between trials so you can build a lineup.
+
+## 13. KNOWN ISSUES / GOTCHAS
+- **Port 8766 already in use** → An old web_app.py is still running. Close all Python windows.
+- **Template mismatch** → Wrong day's player list. Use "Find Template in PC Downloads".
+- **No lineups could be built** → Salary floor too high, max_exposure too tight, or max_overlap too low. Try max_overlap=5 and max_exposure=0.35. Raising Candidate Multiplier now actually helps (see V7 notes; in V6 it was ignored).
+- **0 players loaded on DFF auto-download** → DFF deletes projections after games end. Use an archived slate or re-run when games are scheduled.
+- **pd.concat FutureWarning** → Harmless, appears whenever a learning CSV is empty on first write.
+- **AMD GPU / CuPy** → Don't. Use torch-directml inside the .venv-gpu environment.
+
+## 14. SELF-TEST BEFORE EVERY COMMIT
+Run run_selftest.bat. Expected tail: ALL GOOD. If any line says FAIL, open the newest log in `logs/selftest_after_<N>.txt` and fix.
+
+## 15. BACKUPS: USE GIT (RECOMMENDED)
+The folder has `_old.py`, `new_1 - broken.py`, `web_app - Copy.py` and files edited by several AI tools. Git replaces all of that and lets you undo a bad edit in one command.
+1. In the app folder: `git init`, then create `.gitignore` containing: `dff_profile/`, `uploads/`, `slate_archive/`, `nba_cache/`, `logs/`, `.venv-gpu/`, `__pycache__/`, `config/web_prefs.json` (it contains your access key).
+2. After `run_selftest.bat` says ALL GOOD: `git add -A` then `git commit -m "what changed"`.
+3. To undo: `git checkout -- web_app.py` (or `git log` / `git revert`).
+
+## 16. V7 CHANGE LOG (review pass on new_1.py, web_app.py, this file)
+Changes that alter model behaviour (re-run Backtest / Auto-Tune before trusting old tuned values):
+- **Candidate Multiplier is now honoured.** V6 computed it and then generated `needed * 5` regardless. Default 5.0 = same as before, but any saved profile with a different value (for example from Auto-Tune) will now behave differently, and Auto-Tune results that varied this setting were measuring noise.
+- **Blank seed is now random.** On multi-core machines the parallel simulation and field workers used `(seed or 42) + i`, so every build used identical simulations and the same field noise. Seeds now come from the pipeline RNG (reproducible when Seed is set).
+- **Field chunks no longer drop lineups** (20000 // 11 cores gave 19,998).
+- **Candidate usage penalty fixed for rounds 2+** (carried-over usage was divided by this round's candidate count).
+- **Template names are matched by punctuation / Jr. / accent-insensitive key** before players are dropped, and the log names the highest-projected players that still could not be matched.
+- **New setting `field_sharp_share` (Field sharp-clone share %, default 60 = previous hard-coded value).** After the field is generated, this share of it is overwritten with sim-optimal lineups, which also get injected as your candidates. That is a very large share of a real field and it can make your ROI estimate look worse than reality and push the optimizer away from strong lineups. It is left at 60 so existing results do not shift. Try 0, 10, 25 and compare on Backtest using your two real contest files before choosing.
+- Lottery objectives that silently fell back to EV now log that they did (needs contest entries + entry fee + prize table).
+- Backtest runs (skip_live_news) no longer fall through into the news code with an unbound variable.
+
+Bug fixes in web_app.py (see the header of web_app.py for the full list): `/api/select` 404; names with apostrophes (De'Aaron Fox etc.) breaking Exposure/Pool handlers; Backtest always assuming 150 entries; backtest field losing tied ranks; `/api/backtest` upload crashing; optuna no longer required just to start the app.
+
+Not reviewed in V7: the Tkinter GUI class (about 1,500 lines of new_1.py), SimulationEngine internals beyond the parts above, and every file not uploaded (pbp_engine, nba_feed, nba_news, news_monitor, late_swap, payouts, field_model, auto_tune, selftest ...).
+
+Open question worth testing: in SimulationEngine.run the five stat shocks are mixed with position weights that sum to 1 and are not re-standardised, so the resulting player-level shock has variance below 1. If shape calibration is not compensating for this, player volatility is understated.
+
+## 17. SELFTEST TODO
+Add two checks to selftest.py: (1) `alias_template_ids` maps "A.J. Smith Jr." to a template row "AJ Smith"; (2) a seeded build twice gives identical lineups and an unseeded one does not.
+
+## 18. V8 NOTE: AUTO-TUNE REWRITE
+auto_tune.py was rewritten as the staged tuner in 8.1. The Optuna version, runtime_dials.json and the jackpot-weighted score are gone. The old 16-trial runtime test could not separate candidate_mult settings (one slate's first-place hit decided the winner) and it ran with the learned models on, which leaks the scored slate into their training. The new base keeps those models off. Candidate multiplier 8 and optimal sims 300 are simply part of the base.

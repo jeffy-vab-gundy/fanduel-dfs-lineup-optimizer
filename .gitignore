@@ -1,0 +1,46 @@
+# ---- NBA DFS project: version only the code, configs and small data; never the big or private stuff ----
+
+# Python / environments / downloaded tooling
+.venv*/
+python/
+__pycache__/
+*.pyc
+
+# Big or regenerated data (already backed up elsewhere or re-creatable)
+slate_archive/
+raw_results/
+raw_slates/
+uploads/
+generated/
+data/
+fanduel_sync/
+nba_cache/
+logs/
+update_pending/
+backups/
+backup_before_update/
+learning_backups/
+
+# Browser profile (cookies / sign-ins)
+dff_profile/
+
+# Experiment output and per-night logs (the code in experiments/ IS tracked; score_ledger.csv IS tracked)
+experiments/out/
+experiments/props/
+experiments/shadow/
+experiments/extra_logs/
+experiments/ledger_backups/
+
+# Private or machine-specific (API keys, app key, notification topic, caches)
+web_prefs.json
+news_cache.json
+*key*.txt
+.env
+*.tmp
+*.pma
+
+# Big media and raw contest downloads (added 11/28 checkpoint)
+audiobook_transcribe/**/*.mp3
+audiobook_transcribe/**/*.wav
+results_inbox/
+

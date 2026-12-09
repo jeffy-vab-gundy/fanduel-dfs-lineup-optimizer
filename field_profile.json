@@ -1,0 +1,24 @@
+{
+ "params": {
+  "spend_tol": 450,
+  "temp_lo": 0.3,
+  "temp_hi": 3.4,
+  "clone_share": 0.25,
+  "clone_pool": 800,
+  "zipf_a": 0.7,
+  "clone_temp_lo": 0.35,
+  "clone_temp_hi": 0.7,
+  "clone_proj_pull": 1.5,
+  "ipf_iters": 3,
+  "ipf_pilot": 1500,
+  "ipf_power": 0.8
+ },
+ "meta": {
+  "contests": [
+   "136166-281367317.csv",
+   "136036-281319394__1_.csv"
+  ],
+  "loss": 3.38,
+  "fitted": "2026-11-04 02:48"
+ }
+}
